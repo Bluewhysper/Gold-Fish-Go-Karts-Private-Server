@@ -5,16 +5,15 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8080;
 const DB = 'users.json';
-const users = new Map(fs.existsSync(DB) ? Object.entries(JSON.parse(fs.readFileSync(DB, 'utf8'))) : []);
+const users = new Map(); // filled by load() at startup
 const tokens = new Map(); // token -> username (lost on restart)
 
-const save = () => fs.writeFileSync(DB, JSON.stringify(Object.fromEntries(users), null, 2));
 const hash = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString('hex');
 
 function createUser(name, pw) {
   const salt = crypto.randomBytes(16).toString('hex');
   users.set(name, { salt, hash: hash(pw, salt) });
-  save();
+  persist('users', name, users.get(name));
 }
 
 function session(name) {
@@ -35,8 +34,35 @@ function parse(body) {
 
 // ---- Track gallery (RequestHandler) ----
 const TRACKS = 'circuits.json';
-const tracks = fs.existsSync(TRACKS) ? JSON.parse(fs.readFileSync(TRACKS, 'utf8')) : {};
-const saveTracks = () => fs.writeFileSync(TRACKS, JSON.stringify(tracks));
+const tracks = {};
+
+// ---- Storage: MongoDB if MONGODB_URI is set, otherwise local JSON files ----
+let db = null;
+const readJson = f => fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : {};
+
+async function load() {
+  if (process.env.MONGODB_URI) {
+    const { MongoClient } = require('mongodb');
+    const client = await new MongoClient(process.env.MONGODB_URI).connect();
+    db = client.db('goldfish');
+    for (const { _id, ...u } of await db.collection('users').find().toArray()) users.set(_id, u);
+    for (const { _id, ...t } of await db.collection('tracks').find().toArray()) tracks[_id] = t;
+  } else {
+    for (const [k, v] of Object.entries(readJson(DB))) users.set(k, v);
+    Object.assign(tracks, readJson(TRACKS));
+  }
+}
+
+function persist(kind, id, value) {
+  if (db) {
+    db.collection(kind).replaceOne({ _id: id }, value, { upsert: true })
+      .catch(e => console.error('DATABASE WRITE FAILED:', e.message));
+  } else if (kind === 'users') {
+    fs.writeFileSync(DB, JSON.stringify(Object.fromEntries(users)));
+  } else {
+    fs.writeFileSync(TRACKS, JSON.stringify(tracks));
+  }
+}
 // The client formats floats in the device's locale, so "12,5" is possible
 const num = v => Number(String(v).replace(',', '.')) || 0;
 const getTrack = id => tracks[Number(id)];
@@ -57,7 +83,7 @@ const routes = {
     do { id = crypto.randomInt(1, 100000); } while (tracks[id]);
     tracks[id] = { circuitID: id, circuitSave, screenshot: screenshot || '',
       highscoreTimeSeconds: num(circuitTimeSeconds), nbFavorites: 0, created: Date.now() };
-    saveTracks();
+    persist('tracks', id, tracks[id]);
     return [200, { circuitID: id }];
   },
   'circuit/fetchcircuits/bydate': q => page(q, (a, b) => b.created - a.created),
@@ -75,7 +101,7 @@ const routes = {
     if (time > 0 && (!t.highscoreTimeSeconds || time < t.highscoreTimeSeconds)) t.highscoreTimeSeconds = time;
     if (favorite === 'added') t.nbFavorites++;
     if (favorite === 'removed' && t.nbFavorites > 0) t.nbFavorites--;
-    saveTracks();
+    persist('tracks', t.circuitID, t);
     return [200, {}];
   },
 
@@ -147,6 +173,7 @@ function mainPhp(raw, binaryLength, res) {
 const safe = n => String(n).replace(/[^\w.-]/g, '_').replace(/^\.+/, '_') || '_';
 
 function savePhp(raw, binaryLength, res) {
+  if (process.env.RENDER) return res.end(); // Render sets this; skip save backups there
   try {
     const { data } = JSON.parse(raw.subarray(binaryLength).toString());
     const dir = `backups/${safe(data.id)}/${Date.now()}${data.flag ? '-corrupted' : ''}`;
@@ -164,14 +191,14 @@ function savePhp(raw, binaryLength, res) {
   }
 }
 
-http.createServer((req, res) => {
+load().then(() => http.createServer((req, res) => {
   const chunks = [];
   let size = 0;
   req.on('data', c => {
     size += c.length;
     if (size > 1e7) req.destroy(); else chunks.push(c);
   });
-  req.on('end', () => {
+  req.on('end', () => { try {
     const raw = Buffer.concat(chunks);
     const url = new URL(req.url, 'http://localhost');
     // InternetReachabilityVerifier expects these exact plain-text replies
@@ -191,8 +218,16 @@ http.createServer((req, res) => {
 
     console.log(req.method, req.url, key ? '' : `UNKNOWN ${req.headers['content-type'] || ''} ${body}`);
     const [status, json] = key ? routes[key](data) : [200, {}];
+    if (path.includes('circuit/')) console.log('  ->', status, JSON.stringify(json).slice(0, 200));
     res.writeHead(status, { 'Content-Type': 'application/json' });
     // The client URL-decodes replies, which would corrupt the '+' in Base64 track data
     res.end(JSON.stringify(json).replace(/%/g, '%25').replace(/\+/g, '%2B'));
-  });
-}).listen(PORT, '0.0.0.0', () => console.log('Listening on ' + PORT));
+  } catch (e) {
+    console.error('Bad request:', req.url, e.message);
+    if (!res.headersSent) res.writeHead(400);
+    res.end();
+  } });
+}).listen(PORT, '0.0.0.0', () => console.log(`Listening on ${PORT} (${Object.keys(tracks).length} tracks, storage: ${db ? 'MongoDB' : 'local files'})`))).catch(e => {
+  console.error('Could not load data:', e.message);
+  process.exit(1);
+});
