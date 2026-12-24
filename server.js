@@ -47,6 +47,17 @@ async function load() {
     db = client.db('goldfish');
     for (const { _id, ...u } of await db.collection('users').find().toArray()) users.set(_id, u);
     for (const { _id, ...t } of await db.collection('tracks').find().toArray()) tracks[_id] = t;
+    // Copy over anything from the local JSON files that the database doesn't have yet
+    for (const [name, u] of Object.entries(readJson(DB))) {
+      if (users.has(name)) continue;
+      users.set(name, u);
+      await db.collection('users').replaceOne({ _id: name }, u, { upsert: true });
+    }
+    for (const [key, t] of Object.entries(readJson(TRACKS))) {
+      if (tracks[key]) continue;
+      tracks[key] = t;
+      await db.collection('tracks').replaceOne({ _id: Number(key) }, t, { upsert: true });
+    }
   } else {
     for (const [k, v] of Object.entries(readJson(DB))) users.set(k, v);
     Object.assign(tracks, readJson(TRACKS));
